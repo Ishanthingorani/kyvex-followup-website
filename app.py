@@ -1,10 +1,8 @@
 
 from __future__ import annotations
 
-import hashlib
 import io
 import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -14,8 +12,6 @@ from supabase import create_client
 
 # ==========================================================
 # KYVEX GLOBAL - FOLLOW-UP AUTOMATION PORTAL
-# Website upload + Supabase job queue
-# Windows automation helper is a separate next stage.
 # ==========================================================
 
 st.set_page_config(
@@ -23,6 +19,14 @@ st.set_page_config(
     page_icon="📨",
     layout="wide"
 )
+
+BUCKET_NAME = st.secrets.get(
+    "SUPABASE_BUCKET",
+    "kyvex-followup-files"
+)
+
+NAME_COLUMN = "Name"
+
 
 st.markdown("""
 <style>
@@ -37,16 +41,6 @@ div[data-testid="stMetric"] {
 }
 </style>
 """, unsafe_allow_html=True)
-
-
-# ==========================================================
-# CONFIGURATION
-# ==========================================================
-
-BUCKET_NAME = st.secrets.get(
-    "SUPABASE_BUCKET",
-    "kyvex-followup-files"
-)
 
 
 # ==========================================================
@@ -75,10 +69,7 @@ def verify_login(username: str, password: str):
         users = st.secrets["users"]
         record = users.get(username)
 
-        if not record:
-            return None
-
-        if password == record.get("password"):
+        if record and password == record.get("password"):
             return {
                 "username": username,
                 "role": record.get("role", "user")
@@ -93,15 +84,11 @@ def verify_login(username: str, password: str):
 def login_screen():
     st.title("KYVEX GLOBAL")
     st.subheader("Follow-Up Automation Portal")
-
     st.caption("Sign in with your account credentials.")
 
     with st.form("login_form"):
         username = st.text_input("User ID")
-        password = st.text_input(
-            "Password",
-            type="password"
-        )
+        password = st.text_input("Password", type="password")
 
         submitted = st.form_submit_button(
             "Login",
@@ -109,10 +96,7 @@ def login_screen():
         )
 
     if submitted:
-        user = verify_login(
-            username.strip(),
-            password
-        )
+        user = verify_login(username.strip(), password)
 
         if user:
             st.session_state.user = user
@@ -138,10 +122,36 @@ def validate_excel(file_data: bytes, sheet_name: str):
         if df.empty:
             return False, "The selected worksheet is empty.", 0, df
 
-        if len(df.columns) == 0:
-            return False, "No columns were found in the worksheet.", 0, df
+        if NAME_COLUMN not in df.columns:
+            return (
+                False,
+                f"Required column '{NAME_COLUMN}' was not found. "
+                f"Available columns: {list(df.columns)}",
+                0,
+                df
+            )
 
-        return True, "Excel file validated successfully.", len(df), df
+        # Count only rows that contain a customer name.
+        customer_names = (
+            df[NAME_COLUMN]
+            .fillna("")
+            .astype(str)
+            .str.strip()
+        )
+
+        total_customers = int(
+            customer_names.ne("").sum()
+        )
+
+        if total_customers == 0:
+            return False, "No customer names were found.", 0, df
+
+        return (
+            True,
+            "Excel file validated successfully.",
+            total_customers,
+            df
+        )
 
     except Exception as exc:
         return False, f"Excel validation failed: {exc}", 0, None
@@ -151,7 +161,12 @@ def validate_excel(file_data: bytes, sheet_name: str):
 # CREATE AUTOMATION JOB
 # ==========================================================
 
-def create_job(username: str, filename: str, file_data: bytes):
+def create_job(
+    username: str,
+    filename: str,
+    file_data: bytes,
+    total_customers: int
+):
     supabase = get_supabase()
 
     job_id = str(uuid.uuid4())
@@ -162,7 +177,7 @@ def create_job(username: str, filename: str, file_data: bytes):
         f"incoming/{username}/{job_id}_{safe_name}"
     )
 
-    # Upload Excel to private Supabase Storage
+    # Upload Excel to private Supabase Storage.
     supabase.storage.from_(BUCKET_NAME).upload(
         path=storage_path,
         file=file_data,
@@ -173,14 +188,18 @@ def create_job(username: str, filename: str, file_data: bytes):
         }
     )
 
-    # IMPORTANT: id is explicitly included so the
-    # database job ID matches the ID displayed by the website.
+    # These names match the actual database columns.
     job_data = {
         "id": job_id,
         "user_id": username,
         "original_filename": filename,
         "input_file_path": storage_path,
-        "status": "queued"
+        "status": "queued",
+        "total_customers": int(total_customers),
+        "processed_customers": 0,
+        "sent_count": 0,
+        "skipped_count": 0,
+        "failed_count": 0
     }
 
     try:
@@ -192,12 +211,14 @@ def create_job(username: str, filename: str, file_data: bytes):
         )
 
         if not result.data:
-            raise RuntimeError("The job was not saved in the database.")
+            raise RuntimeError(
+                "The job was not saved in the database."
+            )
 
         return job_id
 
     except Exception:
-        # Attempt to remove the uploaded file if job creation fails.
+        # Remove uploaded Excel if job creation fails.
         try:
             supabase.storage.from_(BUCKET_NAME).remove(
                 [storage_path]
@@ -209,14 +230,12 @@ def create_job(username: str, filename: str, file_data: bytes):
 
 
 # ==========================================================
-# LOAD USER'S JOBS
+# LOAD USER JOBS
 # ==========================================================
 
 def load_jobs(username: str):
     supabase = get_supabase()
 
-    # Select all columns because the database schema may
-    # contain additional progress and result fields.
     result = (
         supabase
         .table("automation_jobs")
@@ -278,6 +297,7 @@ def dashboard():
     )
 
     if uploaded_file is not None:
+
         file_data = uploaded_file.getvalue()
 
         try:
@@ -291,25 +311,27 @@ def dashboard():
                 key=f"sheet_{username}"
             )
 
-            valid, message, total_rows, df = validate_excel(
+            valid, message, total_customers, df = validate_excel(
                 file_data,
                 selected_sheet
             )
 
             if valid:
+
                 st.success(message)
 
                 st.write(f"**File:** {uploaded_file.name}")
-                st.write(f"**Customer records:** {total_rows}")
+                st.write(f"**Customer records:** {total_customers}")
 
                 st.write("Preview:")
+
                 st.dataframe(
                     df.head(10),
                     use_container_width=True
                 )
 
                 st.caption(
-                    "This preview does not send any customer messages."
+                    "Previewing the file does not send any messages."
                 )
 
                 st.divider()
@@ -325,26 +347,30 @@ def dashboard():
                     use_container_width=True,
                     disabled=not confirm_upload
                 ):
+
                     try:
                         with st.spinner(
                             "Uploading Excel and creating job..."
                         ):
+
                             job_id = create_job(
-                                username,
-                                uploaded_file.name,
-                                file_data
+                                username=username,
+                                filename=uploaded_file.name,
+                                file_data=file_data,
+                                total_customers=total_customers
                             )
 
                         st.success(
                             "Automation job successfully added to the queue."
                         )
 
+                        st.write("**Job ID:**")
                         st.code(job_id)
 
                         st.info(
-                            "Job status: QUEUED. "
-                            "The Windows automation helper is not connected yet. "
-                            "No customer messages have been sent."
+                            f"Job status: QUEUED. "
+                            f"Total customers: {total_customers}. "
+                            "No messages have been sent."
                         )
 
                         st.rerun()
@@ -377,6 +403,7 @@ def dashboard():
             st.info("No automation jobs found.")
 
         else:
+
             total_jobs = len(jobs)
 
             queued = sum(
@@ -410,44 +437,52 @@ def dashboard():
             st.divider()
 
             for job in jobs:
+
                 job_id = job.get("id", "")
                 status = job.get("status", "unknown")
 
+                filename = job.get(
+                    "original_filename",
+                    "Excel file"
+                )
+
                 with st.expander(
-                    f"{job.get('original_filename', 'Excel file')} — {status.upper()}"
+                    f"{filename} — {status.upper()}"
                 ):
+
                     st.write(f"**Job ID:** {job_id}")
                     st.write(f"**Status:** {status}")
-                    st.write(
-                        f"**Created:** {job.get('created_at', 'Not available')}"
-                    )
 
                     st.write(
-                        f"**Total records:** {job.get('total_count', 0)}"
+                        f"**Created:** "
+                        f"{job.get('created_at', 'Not available')}"
                     )
 
-                    st.write(
-                        f"**Processed:** {job.get('processed_count', 0)}"
-                    )
+                    # Correct database column names.
+                    total = job.get("total_customers") or 0
+                    processed = job.get("processed_customers") or 0
+                    sent = job.get("sent_count") or 0
+                    skipped = job.get("skipped_count") or 0
+                    failed_count = job.get("failed_count") or 0
 
-                    st.write(
-                        f"**Sent:** {job.get('sent_count', 0)}"
-                    )
+                    st.write(f"**Total customers:** {total}")
+                    st.write(f"**Processed customers:** {processed}")
+                    st.write(f"**Sent:** {sent}")
+                    st.write(f"**Skipped:** {skipped}")
+                    st.write(f"**Failed:** {failed_count}")
 
-                    st.write(
-                        f"**Skipped:** {job.get('skipped_count', 0)}"
-                    )
-
-                    st.write(
-                        f"**Failed:** {job.get('failed_count', 0)}"
-                    )
+                    if total:
+                        progress = min(processed / total, 1.0)
+                        st.progress(progress)
 
                     if job.get("error_message"):
                         st.error(job["error_message"])
 
                     if job.get("result_file_path"):
                         st.info(
-                            "A result file is recorded for this job."
+                            "A result file is recorded for this job. "
+                            "Download functionality will be connected "
+                            "in the next integration stage."
                         )
 
     except Exception as exc:
@@ -458,6 +493,7 @@ def dashboard():
     # ------------------------------------------------------
 
     if user.get("role") == "admin":
+
         st.divider()
         st.subheader("Administrator")
 
@@ -470,16 +506,16 @@ def dashboard():
         )
 
     # ------------------------------------------------------
-    # IMPORTANT NOTICE
+    # AUTOMATION NOTICE
     # ------------------------------------------------------
 
     st.divider()
 
     st.warning(
-        "The website upload and Supabase job queue are the current "
-        "integration stage. The Windows Helper and original Playwright "
-        "bot are not connected yet. Jobs will remain QUEUED until that "
-        "integration is completed. No automatic sending is active."
+        "The website upload and Supabase job queue are connected. "
+        "The Windows Helper and original Playwright bot are not "
+        "connected yet. Jobs will remain QUEUED until that integration "
+        "is completed. No automatic sending is active."
     )
 
 
