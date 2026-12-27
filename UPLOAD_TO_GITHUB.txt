@@ -1,0 +1,12 @@
+GITHUB UPLOAD STEPS
+
+1. Extract KYVEX_Followup_GitHub_Starter.zip on your computer.
+2. Open your private GitHub repository in your browser.
+3. Click Add file > Upload files.
+4. Open the extracted folder and select all files INSIDE it (including hidden .gitignore and .streamlit folder if visible).
+5. Drag them into the GitHub upload area.
+6. Commit changes.
+7. Do NOT upload .streamlit/secrets.toml, bot_profile, customer Excel, browser cookies, or logs.
+
+For Streamlit deployment use main file path: website/app.py
+Add the contents of your private secrets.toml.example (after changing passwords) to Streamlit Cloud Secrets.
