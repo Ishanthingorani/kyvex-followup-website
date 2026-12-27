@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import io
 import uuid
+import hashlib
+import secrets
 from pathlib import Path
 
 import pandas as pd
@@ -131,7 +133,6 @@ def validate_excel(file_data: bytes, sheet_name: str):
                 df
             )
 
-        # Count only rows that contain a customer name.
         customer_names = (
             df[NAME_COLUMN]
             .fillna("")
@@ -139,19 +140,12 @@ def validate_excel(file_data: bytes, sheet_name: str):
             .str.strip()
         )
 
-        total_customers = int(
-            customer_names.ne("").sum()
-        )
+        total_customers = int(customer_names.ne("").sum())
 
         if total_customers == 0:
             return False, "No customer names were found.", 0, df
 
-        return (
-            True,
-            "Excel file validated successfully.",
-            total_customers,
-            df
-        )
+        return True, "Excel file validated successfully.", total_customers, df
 
     except Exception as exc:
         return False, f"Excel validation failed: {exc}", 0, None
@@ -161,23 +155,14 @@ def validate_excel(file_data: bytes, sheet_name: str):
 # CREATE AUTOMATION JOB
 # ==========================================================
 
-def create_job(
-    username: str,
-    filename: str,
-    file_data: bytes,
-    total_customers: int
-):
+def create_job(username, filename, file_data, total_customers):
     supabase = get_supabase()
 
     job_id = str(uuid.uuid4())
-
     safe_name = Path(filename).name.replace(" ", "_")
 
-    storage_path = (
-        f"incoming/{username}/{job_id}_{safe_name}"
-    )
+    storage_path = f"incoming/{username}/{job_id}_{safe_name}"
 
-    # Upload Excel to private Supabase Storage.
     supabase.storage.from_(BUCKET_NAME).upload(
         path=storage_path,
         file=file_data,
@@ -188,7 +173,6 @@ def create_job(
         }
     )
 
-    # These names match the actual database columns.
     job_data = {
         "id": job_id,
         "user_id": username,
@@ -211,18 +195,13 @@ def create_job(
         )
 
         if not result.data:
-            raise RuntimeError(
-                "The job was not saved in the database."
-            )
+            raise RuntimeError("The job was not saved in the database.")
 
         return job_id
 
     except Exception:
-        # Remove uploaded Excel if job creation fails.
         try:
-            supabase.storage.from_(BUCKET_NAME).remove(
-                [storage_path]
-            )
+            supabase.storage.from_(BUCKET_NAME).remove([storage_path])
         except Exception:
             pass
 
@@ -233,11 +212,9 @@ def create_job(
 # LOAD USER JOBS
 # ==========================================================
 
-def load_jobs(username: str):
-    supabase = get_supabase()
-
+def load_jobs(username):
     result = (
-        supabase
+        get_supabase()
         .table("automation_jobs")
         .select("*")
         .eq("user_id", username)
@@ -250,10 +227,123 @@ def load_jobs(username: str):
 
 
 # ==========================================================
+# ADMIN - DEVICE TOKEN GENERATION
+# ==========================================================
+
+def admin_device_manager():
+    st.divider()
+    st.subheader("Administrator")
+    st.markdown("### Generate Windows Helper Device Token")
+
+    st.info(
+        "Generate a separate device token for each user's Windows PC. "
+        "The database stores only the token hash."
+    )
+
+    try:
+        configured_users = list(st.secrets["users"].keys())
+
+        if not configured_users:
+            st.warning("No website users are configured.")
+            return
+
+        selected_user = st.selectbox(
+            "Select user account",
+            configured_users,
+            key="admin_device_user"
+        )
+
+        device_name = st.text_input(
+            "Device name",
+            value=f"{selected_user} Windows PC",
+            key="admin_device_name"
+        )
+
+        if st.button(
+            "Generate Device Token",
+            type="primary",
+            use_container_width=True
+        ):
+
+            if not device_name.strip():
+                st.error("Please enter a device name.")
+
+            else:
+                # Generate a cryptographically secure 64-character token.
+                raw_token = secrets.token_hex(32)
+
+                # Store only SHA-256 hash in Supabase.
+                token_hash = hashlib.sha256(
+                    raw_token.encode("utf-8")
+                ).hexdigest()
+
+                response = (
+                    get_supabase()
+                    .table("kyvex_devices")
+                    .insert({
+                        "user_id": selected_user,
+                        "token_hash": token_hash,
+                        "device_name": device_name.strip(),
+                        "active": True
+                    })
+                    .execute()
+                )
+
+                if not response.data:
+                    raise RuntimeError("Device registration failed.")
+
+                st.session_state["new_device_token"] = raw_token
+                st.session_state["new_device_user"] = selected_user
+                st.session_state["new_device_name"] = device_name.strip()
+
+        if st.session_state.get("new_device_token"):
+
+            st.success(
+                "Device token generated successfully."
+            )
+
+            st.write(
+                f"**User:** {st.session_state['new_device_user']}"
+            )
+
+            st.write(
+                f"**Device:** {st.session_state['new_device_name']}"
+            )
+
+            st.warning(
+                "Copy this token now. It will be hidden when you close "
+                "this message. Never share it publicly or upload it to GitHub."
+            )
+
+            st.code(
+                st.session_state["new_device_token"],
+                language="text"
+            )
+
+            st.button(
+                "Hide Token",
+                on_click=lambda: (
+                    st.session_state.pop("new_device_token", None),
+                    st.session_state.pop("new_device_user", None),
+                    st.session_state.pop("new_device_name", None)
+                )
+            )
+
+    except Exception as exc:
+        st.error(f"Device token generation failed: {exc}")
+
+    st.caption(
+        "Each device requires its own token. Do not reuse tokens "
+        "between users or computers."
+    )
+
+
+# ==========================================================
 # DASHBOARD
 # ==========================================================
 
 def dashboard():
+
     user = st.session_state.user
     username = user["username"]
 
@@ -268,9 +358,7 @@ def dashboard():
             st.session_state.pop("user", None)
             st.rerun()
 
-    # ------------------------------------------------------
     # CONNECTION STATUS
-    # ------------------------------------------------------
 
     st.subheader("System Connection")
 
@@ -284,9 +372,7 @@ def dashboard():
 
     st.divider()
 
-    # ------------------------------------------------------
     # EXCEL UPLOAD
-    # ------------------------------------------------------
 
     st.subheader("1. Upload Customer Excel")
 
@@ -301,9 +387,7 @@ def dashboard():
         file_data = uploaded_file.getvalue()
 
         try:
-            workbook = pd.ExcelFile(
-                io.BytesIO(file_data)
-            )
+            workbook = pd.ExcelFile(io.BytesIO(file_data))
 
             selected_sheet = st.selectbox(
                 "Select worksheet",
@@ -319,11 +403,8 @@ def dashboard():
             if valid:
 
                 st.success(message)
-
                 st.write(f"**File:** {uploaded_file.name}")
                 st.write(f"**Customer records:** {total_customers}")
-
-                st.write("Preview:")
 
                 st.dataframe(
                     df.head(10),
@@ -386,9 +467,7 @@ def dashboard():
         except Exception as exc:
             st.error(f"Could not read Excel file: {exc}")
 
-    # ------------------------------------------------------
     # AUTOMATION JOBS
-    # ------------------------------------------------------
 
     st.divider()
     st.subheader("2. Automation Jobs")
@@ -440,11 +519,7 @@ def dashboard():
 
                 job_id = job.get("id", "")
                 status = job.get("status", "unknown")
-
-                filename = job.get(
-                    "original_filename",
-                    "Excel file"
-                )
+                filename = job.get("original_filename", "Excel file")
 
                 with st.expander(
                     f"{filename} — {status.upper()}"
@@ -452,13 +527,10 @@ def dashboard():
 
                     st.write(f"**Job ID:** {job_id}")
                     st.write(f"**Status:** {status}")
-
                     st.write(
-                        f"**Created:** "
-                        f"{job.get('created_at', 'Not available')}"
+                        f"**Created:** {job.get('created_at', 'Not available')}"
                     )
 
-                    # Correct database column names.
                     total = job.get("total_customers") or 0
                     processed = job.get("processed_customers") or 0
                     sent = job.get("sent_count") or 0
@@ -488,34 +560,20 @@ def dashboard():
     except Exception as exc:
         st.error(f"Could not load automation jobs: {exc}")
 
-    # ------------------------------------------------------
-    # ADMIN
-    # ------------------------------------------------------
+    # ADMIN SECTION
 
     if user.get("role") == "admin":
+        admin_device_manager()
 
-        st.divider()
-        st.subheader("Administrator")
-
-        st.write(
-            "User accounts are configured in Streamlit Secrets."
-        )
-
-        st.caption(
-            "Do not store passwords, API keys, or browser profiles in GitHub."
-        )
-
-    # ------------------------------------------------------
-    # AUTOMATION NOTICE
-    # ------------------------------------------------------
+    # AUTOMATION STATUS
 
     st.divider()
 
     st.warning(
-        "The website upload and Supabase job queue are connected. "
-        "The Windows Helper and original Playwright bot are not "
-        "connected yet. Jobs will remain QUEUED until that integration "
-        "is completed. No automatic sending is active."
+        "Website upload, login and Supabase job queue are connected. "
+        "The Windows Helper and original Playwright bot are not connected "
+        "yet. Jobs remain QUEUED until the helper integration is completed. "
+        "No automatic sending is active."
     )
 
 
